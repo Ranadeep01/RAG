@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+pymupdf
+python-dotenv
+sqlalchemy
+pgvector
+google-genai
+psycopg
+psycopg[binary]
