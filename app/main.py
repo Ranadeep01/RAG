@@ -10,6 +10,7 @@ from sqlalchemy import text
 
 from dotenv import load_dotenv
 from google import genai
+from google.genai import errors as genai_errors
 
 load_dotenv()
 
@@ -26,6 +27,8 @@ logger = logging.getLogger(__name__)
 
 _ocr = None
 _ocr_lock = Lock()
+_reranker = None
+_reranker_lock = Lock()
 
 DB_HOST = os.getenv("DB_HOST")
 DB_PORT = os.getenv("DB_PORT")
@@ -39,6 +42,50 @@ DATABASE_URL = (
 )
 
 engine = create_engine(DATABASE_URL)
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(int(os.getenv(name, str(default))), 1)
+    except ValueError:
+        logger.warning("Invalid integer for %s; using default %d", name, default)
+        return default
+
+
+RERANK_TOP_K = _env_int("RERANK_TOP_K", 10)
+RERANK_TOP_N = min(_env_int("RERANK_TOP_N", 5), RERANK_TOP_K)
+RERANK_MODEL_NAME = os.getenv(
+    "RERANK_MODEL_NAME",
+    "ms-marco-TinyBERT-L-2-v2",
+)
+GENERATION_MODEL = os.getenv("GENERATION_MODEL", "gemini-3.5-flash-lite")
+GENERATION_FALLBACK_MODEL = os.getenv(
+    "GENERATION_FALLBACK_MODEL",
+    "gemini-3.8-flash",
+)
+
+
+def get_reranker():
+    print('reRanking started...')
+    global _reranker
+
+    with _reranker_lock:
+        if _reranker is None:
+            from flashrank import Ranker
+
+            logger.info("Loading reranker model: %s", RERANK_MODEL_NAME)
+            _reranker = Ranker(
+                model_name=RERANK_MODEL_NAME,
+                max_length=256,
+            )
+            logger.info("Reranker initialized and ready for reuse")
+
+    return _reranker
+
+
+@app.on_event("startup")
+def initialize_reranker():
+    get_reranker()
 
 
 def get_ocr():
@@ -235,12 +282,52 @@ def generate_answer(data: str, question: str):
         - If the answer cannot be found in the context, say "I don't know based on the provided context."
         """
 
-    response = client.models.generate_content(
-        model="gemini-3-flash-preview",
-        contents=prompt
-    )
+    try:
+        response = client.models.generate_content(
+            model=GENERATION_MODEL,
+            contents=prompt,
+        )
+    except (genai_errors.ServerError, genai_errors.ClientError) as exc:
+        if getattr(exc, "status_code", None) not in (404, 503):
+            raise
+
+        if GENERATION_FALLBACK_MODEL == GENERATION_MODEL:
+            raise
+
+        logger.warning(
+            "Generation model %s is unavailable; retrying with %s",
+            GENERATION_MODEL,
+            GENERATION_FALLBACK_MODEL,
+        )
+        response = client.models.generate_content(
+            model=GENERATION_FALLBACK_MODEL,
+            contents=prompt,
+        )
 
     return response.text
+
+
+def rerank_results(question: str, results: list[dict]) -> list[dict]:
+    from flashrank import RerankRequest
+
+    passages = [
+        {
+            "id": result["id"],
+            "text": result["chunk_text"],
+        }
+        for result in results
+    ]
+
+    reranked = get_reranker().rerank(
+        RerankRequest(query=question, passages=passages)
+    )
+    results_by_id = {result["id"]: result for result in results}
+
+    return [
+        results_by_id[ranked["id"]]
+        for ranked in reranked[:RERANK_TOP_N]
+        if ranked["id"] in results_by_id
+    ]
 
 @app.get('/check-health')
 def check_health():
@@ -328,7 +415,7 @@ def question(body: dict = Body(...)):
             embedding <=> CAST(:query_embedding AS vector) AS distance
         FROM embeddings
         ORDER BY embedding <=> CAST(:query_embedding AS vector)
-        LIMIT 2
+            LIMIT :top_k
     """)
 
     # 5. Execute the query
@@ -336,12 +423,14 @@ def question(body: dict = Body(...)):
         result = connection.execute(
             query,
             {
-                "query_embedding": query_vector
+                "query_embedding": query_vector,
+                "top_k": RERANK_TOP_K,
             }
         )
 
-        # 6. Convert database rows into dictionaries
+        # 6. Convert database rows into dictionaries and rerank candidates
         results = [dict(row._mapping) for row in result]
+        results = rerank_results(q, results)
 
         ans = generate_answer(results, q)
 

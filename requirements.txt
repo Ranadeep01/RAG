@@ -9,5 +9,6 @@ python-dotenv
 sqlalchemy
 pgvector
 google-genai
+flashrank
 psycopg
 psycopg[binary]
