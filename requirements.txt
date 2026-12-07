@@ -1,6 +1,10 @@
 fastapi
+python-multipart
 uvicorn
 pymupdf
+paddleocr>=3.0,<4.0
+paddlepaddle>=3.2,<4.0
+onnxruntime
 python-dotenv
 sqlalchemy
 pgvector
